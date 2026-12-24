@@ -1261,3 +1261,11 @@ public struct SynthesisResult: Sendable {
         self.synthesisTime = synthesisTime
     }
 }
+
+extension KokoroEngine {
+    /// Total tokens across all synthesis chunks, including each chunk's boundary tokens.
+    /// Runs text preparation without generating audio.
+    public func tokenCount(for text: String) -> Int {
+        prepareChunks(text: text).mergedTokenIds.reduce(0) { $0 + $1.count }
+    }
+}
