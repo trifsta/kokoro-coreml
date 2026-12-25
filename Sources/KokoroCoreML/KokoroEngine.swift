@@ -4,6 +4,14 @@ import CoreML
 import Foundation
 import os
 
+/// Decoder used for warmup and synthesis. An injected decoder must serialize
+/// access to mutable state because warmup can overlap the first prediction.
+public protocol KokoroDecoder {
+    func prediction(from input: MLFeatureProvider) throws -> MLFeatureProvider
+}
+
+extension MLModel: KokoroDecoder {}
+
 /// High-quality text-to-speech engine using Kokoro-82M CoreML models.
 ///
 /// Uses a single dynamic frontend (predictor, CPU) + backend (decoder, GPU)
@@ -148,7 +156,7 @@ public final class KokoroEngine: @unchecked Sendable {
     private let tokenizer: Tokenizer
     private let voiceStore: VoiceStore
     private var _frontend: MLModel?
-    private var _backend: MLModel?
+    private var _backend: (any KokoroDecoder)?
     private var _loadError: Error?
     private let _loadCondition = NSCondition()
     private let _isReady = OSAllocatedUnfairLock(initialState: false)
@@ -156,21 +164,27 @@ public final class KokoroEngine: @unchecked Sendable {
     /// Whether the engine has completed background warmup.
     public var isReady: Bool { _isReady.withLock { $0 } }
 
+    public typealias DecoderFactory = @Sendable (URL) throws -> any KokoroDecoder
+    private let makeDecoder: DecoderFactory
+
     /// Creates a KokoroEngine from cached models.
     ///
     /// Returns immediately — models load and warm up in the background.
     /// Synthesis calls block until loading completes. Check ``isReady``
     /// to know when warmup is fully done.
-    /// When `true`, forces all CoreML models to run on CPU only.
-    /// Required for iOS Simulator where GPU compute produces garbage output.
-    private let forceCPU: Bool
-
+    /// The default decoder uses Core ML and honors forceCPU. An optional
+    /// factory receives the compiled backend URL on the model loading thread.
     public init(
         modelDirectory: URL,
         phonemizer: (any Phonemizer)? = nil,
-        forceCPU: Bool = false
+        forceCPU: Bool = false,
+        makeDecoder: DecoderFactory? = nil
     ) throws {
-        self.forceCPU = forceCPU
+        self.makeDecoder = makeDecoder ?? { url in
+            let configuration = MLModelConfiguration()
+            configuration.computeUnits = forceCPU ? .cpuOnly : .all
+            return try MLModel(contentsOf: url, configuration: configuration)
+        }
         guard ModelManager.modelsAvailable(at: modelDirectory) else {
             throw KokoroError.modelsNotAvailable(modelDirectory)
         }
@@ -493,7 +507,7 @@ public final class KokoroEngine: @unchecked Sendable {
     // MARK: - Loading & Warmup
 
     /// Block until both models are loaded, or throw if loading failed.
-    private func awaitModels() throws -> (frontend: MLModel, backend: MLModel) {
+    private func awaitModels() throws -> (frontend: MLModel, backend: any KokoroDecoder) {
         _loadCondition.lock()
         defer { _loadCondition.unlock() }
         while _frontend == nil || _backend == nil {
@@ -514,20 +528,18 @@ public final class KokoroEngine: @unchecked Sendable {
     private func loadAndWarmUp(frontendURL: URL, backendURL: URL) {
         let feConfig = MLModelConfiguration()
         feConfig.computeUnits = .cpuOnly
-        let beConfig = MLModelConfiguration()
-        beConfig.computeUnits = forceCPU ? .cpuOnly : .all
 
-        // Start backend on a separate thread (GPU shader compilation is the slow part)
-        var loadedBE: MLModel?
-        var beError: Error?
+        // Publish the decoder under the same lock as the frontend. A caller
+        // cannot start synthesis until both models are available.
         let beSem = DispatchSemaphore(value: 0)
-
-        let beThread = Thread {
-            do {
-                loadedBE = try MLModel(contentsOf: backendURL, configuration: beConfig)
-            } catch {
-                beError = error
+        let beThread = Thread { [self] in
+            let result = Result { try makeDecoder(backendURL) }
+            _loadCondition.lock()
+            switch result {
+            case .success(let decoder): _backend = decoder
+            case .failure(let error): _loadError = error
             }
+            _loadCondition.unlock()
             beSem.signal()
         }
         beThread.stackSize = 8 * 1024 * 1024
@@ -552,18 +564,13 @@ public final class KokoroEngine: @unchecked Sendable {
         // Wait for backend
         beSem.wait()
 
-        guard let be = loadedBE else {
-            _loadCondition.lock()
-            _loadError = beError ?? KokoroError.inferenceFailed("Backend load failed")
+        _loadCondition.lock()
+        guard let be = _backend else {
             _loadCondition.broadcast()
             _loadCondition.unlock()
             return
         }
-
-        // Publish models — unblocks any waiting synthesize() calls
-        _loadCondition.lock()
         _frontend = loadedFE
-        _backend = be
         _loadCondition.broadcast()
         _loadCondition.unlock()
 
@@ -607,7 +614,7 @@ public final class KokoroEngine: @unchecked Sendable {
         }
     }
 
-    private func warmUpBackend(_ model: MLModel, frontendOutput: MLFeatureProvider) {
+    private func warmUpBackend(_ model: any KokoroDecoder, frontendOutput: MLFeatureProvider) {
         do {
             guard let asr = frontendOutput.featureValue(for: Feature.asr)?.multiArrayValue,
                 let f0Pred = frontendOutput.featureValue(for: Feature.f0Pred)?.multiArrayValue,
@@ -782,7 +789,7 @@ public final class KokoroEngine: @unchecked Sendable {
             throw KokoroError.inferenceFailed("Missing frontend outputs")
         }
 
-        // --- Backend (GPU) ---
+        // --- Decoder ---
         MLArrayHelpers.fillStyleArray(from: styleVector, into: sContent, dim: Self.sContentDim)
 
         let backendInput = try MLDictionaryFeatureProvider(dictionary: [
